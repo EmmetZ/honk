@@ -1,0 +1,102 @@
+name: Arch Linux beta.8 package
+
+on:
+  push:
+    branches: [beta8-arch-probe-fix]
+
+permissions:
+  contents: read
+
+jobs:
+  arch-x86-64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_TERM_COLOR: always
+      PKG_ARCH: amd64
+      PKG_VERSION: 0.1.0beta.8
+      PKG_DESCRIPTION: Transparent proxy engine built on eBPF
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Fetch and verify the upstream base tag
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/daeuniverse/honk.git refs/tags/v0.1.0-beta.8:refs/tags/v0.1.0-beta.8
+          test "$(git rev-parse 'v0.1.0-beta.8^{commit}')" = a0d602b353ab565babcc724d18dbaa9d49783c53
+          git merge-base --is-ancestor v0.1.0-beta.8 HEAD
+
+      - name: Read the pinned eBPF Rust toolchain
+        id: toolchain
+        run: echo "ebpf=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' crates/honk-ebpf/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.toolchain.outputs.ebpf }}
+          components: rust-src, llvm-tools
+
+      - name: Install pinned bpf-linker and nfpm
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y zstd
+          source .github/ci/pins.env
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v$BPF_LINKER_VERSION/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "$BPF_LINKER_SHA256  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$CARGO_HOME/bin"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP" nfpm
+
+      - name: Build and verify the eBPF objects
+        run: sh ci/ebpf-objects.sh build legacy-tc
+
+      - name: Fetch the pinned doona editions
+        run: |
+          set -euo pipefail
+          doona_dir=$(ci/fetch-doona.sh)
+          echo "HONK_DOONA_DIR=$doona_dir" >> "$GITHUB_ENV"
+
+      - name: Build honk-core for x86_64 musl
+        run: ci/build-musl.sh honk-core --locked --no-default-features --features ebpf,rprx,clash-api,native-ui,jemalloc
+
+      - name: Package for pacman
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d "$RUNNER_TEMP/honk-pacman.XXXXXX")
+          output="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$output"
+          cp target/x86_64-unknown-linux-musl/release/honk-core "$stage/"
+          cp LICENSE README.md config.dae "$stage/"
+          cp install/{honk-core.service,nfpm.yaml,package-after-install.sh,package-before-remove.sh,package-after-remove.sh} "$stage/"
+          sed -i '/^changelog:/d; s/^release: "1"/release: "2"/; s|^homepage: .*|homepage: https://github.com/EmmetZ/honk/tree/beta8-arch-probe-fix|; s/^maintainer: .*/maintainer: EmmetZ/' "$stage/nfpm.yaml"
+          mkdir "$stage/doona" "$stage/doona-lite"
+          cp -r "$HONK_DOONA_DIR"/{LICENSE,LICENSES,NOTICE,THIRD-PARTY-NOTICES.txt} "$stage/doona/"
+          cp -r "${HONK_DOONA_DIR%/}-lite"/{LICENSE,LICENSES,NOTICE,THIRD-PARTY-NOTICES.txt} "$stage/doona-lite/"
+          cd "$stage"
+          find doona doona-lite -type f | sort | while IFS= read -r file; do
+            printf '  - src: ./%s\n    dst: /usr/share/doc/honk-core/%s\n' "$file" "$file"
+          done >> nfpm.yaml
+          package=honk-core-0.1.0beta.8-2-x86_64.pkg.tar.zst
+          "$RUNNER_TEMP/nfpm" package --config nfpm.yaml --packager archlinux --target "$output/$package"
+          smoke=$(mktemp -d "$RUNNER_TEMP/honk-smoke.XXXXXX")
+          tar --zstd -xf "$output/$package" -C "$smoke"
+          grep -Fx 'pkgname = honk-core' "$smoke/.PKGINFO"
+          grep -Fx 'pkgver = 0.1.0beta.8-2' "$smoke/.PKGINFO"
+          grep -Fx 'arch = x86_64' "$smoke/.PKGINFO"
+          "$smoke/usr/bin/honk-core" --version | grep -F '0.1.0-beta.8'
+          cd "$output"
+          sha256sum "$package" > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: honk-core-arch-x86_64
+          path: |
+            dist/*.pkg.tar.zst
+            dist/SHA256SUMS
+          if-no-files-found: error
